@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    ExternalBlockOrder,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -249,6 +250,7 @@ class KVCacheCoordinator(ABC):
         num_external_computed_tokens: int,
         num_tokens_main_model: int,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        order_blocks: ExternalBlockOrder | None = None,
     ) -> None:
         """Add the new computed blocks to the request. Optionally allocate new
             blocks for external computed tokens (if any).
@@ -262,6 +264,7 @@ class KVCacheCoordinator(ABC):
             num_tokens_main_model: The target-token end of this step.
             skip_zeroing_group_ids: Groups whose external-token blocks are
                 written by an async load and must not be zeroed.
+            order_blocks: Ordering for a single group of external blocks.
 
         """
         # A running request is already tracked in num_cached_block and won't
@@ -290,6 +293,7 @@ class KVCacheCoordinator(ABC):
                     request_id,
                     num_local_computed_tokens,
                     num_external_computed_tokens,
+                    order_blocks=order_blocks,
                     record_for_zeroing=i not in skip_zeroing_group_ids,
                     num_tokens_main_model=num_tokens_main_model,
                 )

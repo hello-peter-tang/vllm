@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pull-specific scheduler-side logic for the NIXL connector."""
 
+import json
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -9,14 +10,22 @@ from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.block_order import (
+    order_blocks,
+    paired_ranges,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.single_type_kv_cache_manager import ExternalBlockOrder
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -33,6 +42,94 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+
+        config = vllm_config.kv_transfer_config
+        assert config is not None
+        self._block_order = config.get_from_extra_config("pull_block_order", "original")
+        if self._block_order not in ("original", "ascending", "match"):
+            raise ValueError("pull_block_order must be original, ascending or match")
+        self._trace_order = config.get_from_extra_config(
+            "trace_pull_block_order", False
+        )
+        groups = kv_cache_config.kv_cache_groups
+        parallel = vllm_config.parallel_config
+        self._order_enabled = (
+            (self._block_order != "original" or self._trace_order)
+            and config.kv_connector in ("NixlPullConnector", "NixlConnector")
+            and self.transfer_tp_size == 1
+            and parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and not self.is_bidirectional_kv_xfer_enabled
+            and not self.use_host_buffer
+            and len(groups) == 1
+            and groups[0].manager_cls is FullAttentionManager
+            and groups[0].block_size == self.block_size
+        )
+
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if self._order_enabled:
+            kv_cache_manager.get_external_block_order = self._get_pull_order
+
+    def _get_pull_order(
+        self, request: "Request", local_tokens: int, external_tokens: int
+    ) -> "ExternalBlockOrder | None":
+        params = request.kv_transfer_params
+        if (
+            not params
+            or not params.get("do_remote_prefill")
+            or params.get("do_remote_decode")
+            or params.get("transfer_mode") != "pull"
+            or params.get("remote_full_block_size") != self.block_size
+            or params.get("tp_size") != 1
+            or params.get("pp_size") != 1
+            or params.get("dcp_size") != 1
+            or params.get("remote_num_tokens") != local_tokens + external_tokens
+            or local_tokens % self.block_size
+        ):
+            return None
+        groups = params.get("remote_block_ids")
+        start = local_tokens // self.block_size
+        count = cdiv(external_tokens, self.block_size)
+        if (
+            not isinstance(groups, (list, tuple))
+            or len(groups) != 1
+            or not isinstance(groups[0], (list, tuple))
+            or len(groups[0]) != start + count
+        ):
+            return None
+        # Mirror the full-attention suffix used by _apply_prefix_caching.
+        source = groups[0][start:]
+        if not all(type(i) is int and i >= 0 for i in source):
+            return None
+
+        def apply(blocks: list["KVCacheBlock"]) -> None:
+            if len(blocks) != count:
+                return
+            if not self._trace_order:
+                order_blocks(source, blocks, self._block_order)
+                return
+            selected = [b.block_id for b in blocks]
+            before = time.perf_counter_ns()
+            order_blocks(source, blocks, self._block_order)
+            order_ns = time.perf_counter_ns() - before
+            assigned = [b.block_id for b in blocks]
+            logger.info(
+                "NIXL_BLOCK_ORDER %s",
+                json.dumps(
+                    dict(
+                        mode=self._block_order,
+                        prefix_blocks=start,
+                        source=source,
+                        selected=selected,
+                        assigned=assigned,
+                        order_ns=order_ns,
+                        paired_ranges=paired_ranges(source, assigned),
+                    )
+                ),
+            )
+
+        return apply
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -278,7 +375,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
 
             remote_num_tokens = request.num_computed_tokens
 
-        return delay_free_blocks, dict(
+        result: dict[str, Any] = dict(
             do_remote_prefill=is_p_node,
             do_remote_decode=is_d_node,
             remote_block_ids=block_ids,
@@ -298,3 +395,6 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             remote_registration_generation=self._registration_generation,
             transfer_mode=self._TRANSFER_MODE,
         )
+        if is_p_node and self._order_enabled:
+            result["remote_full_block_size"] = self.block_size
+        return delay_free_blocks, result

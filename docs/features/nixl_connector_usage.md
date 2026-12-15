@@ -154,6 +154,65 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
   --decoder-ports 8200
 ```
 
+### Experimental Pull block ordering
+
+Set `kv_connector_extra_config.pull_block_order` on both servers. The default,
+`original`, preserves allocation order. `ascending` sorts only the newly selected
+decode destinations of a Pull. `match` also tries to align their contiguous runs
+with the source runs. It keeps the candidate only when it reduces the number of
+paired logical ranges relative to ascending order. The allocator still selects
+the same blocks for that allocation. Subsequent free-list order can differ.
+
+Use one full-attention group, equal block sizes, TP/PP/PCP/DCP of one, direct
+device buffers and unidirectional Pull. The producer advertises
+`remote_full_block_size` when the experiment is enabled. Preserve all
+`kv_transfer_params` in the proxy. A missing hint, unexpected source length or
+unaligned local prefix leaves the allocation unchanged.
+
+For an A/B/C comparison on two NVIDIA GPUs, run this setup in two terminals
+with the same mode and flags. Use the proxy command above in a third terminal.
+
+```bash
+# Change MODE to original, ascending or match. Set GPU=0 for P and GPU=1 for D.
+MODE=match
+GPU=0
+VERIFY=true
+ROLE=kv_producer
+PORT=8100
+if [ "$GPU" = 1 ]; then ROLE=kv_consumer; PORT=8200; fi
+CFG=$(printf '{"kv_connector":"NixlPullConnector","kv_role":"%s","enable_kv_checksum":%s,"kv_load_failure_policy":"fail","kv_connector_extra_config":{"pull_block_order":"%s","trace_pull_block_order":%s}}' "$ROLE" "$VERIFY" "$MODE" "$VERIFY")
+CUDA_VISIBLE_DEVICES=$GPU VLLM_NIXL_SIDE_CHANNEL_PORT=$((5600 + GPU)) \
+  vllm serve Qwen/Qwen3-8B --port "$PORT" --block-size 16 \
+  --enable-prefix-caching --tensor-parallel-size 1 --kv-transfer-config "$CFG"
+```
+
+Use a fixed seed, identical prompt order and a mix of prompt lengths. For example:
+
+```bash
+vllm bench serve --model Qwen/Qwen3-8B --port 8192 \
+  --backend vllm --endpoint /v1/completions --dataset-name random \
+  --random-prefix-len 512 --random-input-len 8192 --random-output-len 32 \
+  --random-range-ratio '{"input":0.5,"output":0.0}' --seed 74129 \
+  --num-prompts 256 --max-concurrency 16 --temperature 0 \
+  --percentile-metrics ttft --metric-percentiles 50,95 --save-result
+```
+
+1. Check correctness first with `VERIFY=true`. Inspect the decoder's
+   `NIXL_BLOCK_ORDER` JSON records for paired IDs and cached prefix lengths.
+   For each trace, `assigned` must be a permutation of `selected`.
+   `source` excludes the locally cached prefix. Confirm eligible pulls actually
+   appear in the logs. Compare generated tokens on repeated greedy inputs and
+   check for checksum failures. Repeated full prefix hits may skip transfers.
+2. Restart both servers for each timed arm with `VERIFY=false`. Use identical
+   warmup and workload sequences. Compare deltas of the decoder's
+   `vllm:nixl_num_descriptors` and `vllm:nixl_xfer_time_seconds` histogram sums
+   and counts, prefix hits, scheduler CPU time and p50/p95 TTFT. The trace's
+   `paired_ranges` is a logical estimate. `order_ns` times only the permutation
+   helper. Neither measures backend descriptors or full scheduling time.
+3. Report how often both sides fragmented. If almost all requests are
+   contiguous, try a smaller KV pool or longer concurrent prompts, keeping
+   settings identical across arms. Report preemptions separately.
+
 ### Decode context parallelism
 
 NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.

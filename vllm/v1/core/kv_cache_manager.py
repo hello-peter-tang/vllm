@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    ExternalBlockOrder,
     FullAttentionManager,
     MambaManager,
     get_kv_cache_kind,
@@ -189,6 +190,10 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        # Connector hint scoped to one allocation, never stored on the request.
+        self.get_external_block_order: (
+            Callable[[Request, int, int], ExternalBlockOrder | None] | None
+        ) = None
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -664,7 +669,18 @@ class KVCacheManager:
         ):
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
+            order_blocks = None
+            if (
+                self.get_external_block_order is not None
+                and self.num_kv_cache_groups == 1
+                and num_external_computed_tokens > 0
+                and not request.num_computed_tokens
+            ):
+                order_blocks = self.get_external_block_order(
+                    request, num_local_computed_tokens, num_external_computed_tokens
+                )
             self.coordinator.allocate_new_computed_blocks(
+                order_blocks=order_blocks,
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,
                 num_local_computed_tokens=num_local_computed_tokens,

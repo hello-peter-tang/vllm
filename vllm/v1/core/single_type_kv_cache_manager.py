@@ -3,7 +3,7 @@
 import itertools
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
@@ -43,6 +43,9 @@ if TYPE_CHECKING:
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
 # been extended once (retained as a one-turn rollback fallback).
 _FALLBACK_TIP: Final = BlockHash(b"")
+
+
+ExternalBlockOrder = Callable[[list[KVCacheBlock]], None]
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -460,6 +463,7 @@ class SingleTypeKVCacheManager(ABC):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        order_blocks: ExternalBlockOrder | None = None,
     ) -> None:
         """Allocate new blocks for external (KV-connector) computed tokens.
 
@@ -475,6 +479,7 @@ class SingleTypeKVCacheManager(ABC):
                 the load writes them after this step, which zeroing would race.
             num_tokens_main_model: The target-token end of the step this load
                 belongs to, as for `allocate_new_blocks`.
+            order_blocks: Optional permutation of newly allocated destinations.
 
         """
         num_total_computed_tokens = (
@@ -500,6 +505,8 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
         num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
         allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        if order_blocks is not None:
+            order_blocks(allocated_blocks)
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
@@ -1720,6 +1727,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        order_blocks: ExternalBlockOrder | None = None,
     ) -> None:
         self._claim_ring_block(request_id, record_for_zeroing)
 
@@ -2957,6 +2965,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        order_blocks: ExternalBlockOrder | None = None,
     ) -> None:
         # Cross-attention does not use prefix caching / external KV loads.
         return
@@ -3097,6 +3106,7 @@ class HiSparseHostManager(FullAttentionManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        order_blocks: ExternalBlockOrder | None = None,
     ) -> None:
         if num_external_computed_tokens <= 0:
             return
@@ -3303,6 +3313,7 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        order_blocks: ExternalBlockOrder | None = None,
     ) -> None:
         self.request_hot_buffer(request_id)
 
@@ -3384,6 +3395,7 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        order_blocks: ExternalBlockOrder | None = None,
     ) -> None:
         """Reserve a writable final page; earlier imported pages stay on host."""
         assert num_external_computed_tokens > 0
