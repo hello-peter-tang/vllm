@@ -193,19 +193,22 @@ def test_topk_logprobs_binder_chunking_tp_scaling_and_validation(
     with pytest.raises(ValueError, match="requires LM-head hidden_states"):
         capturer.snapshot(4, FieldCaptureContext(hidden_states=None))
 
-    # Validation guards: k > org_vocab_size, k > shard size, logits_as_input,
-    # and models without logits_processor / lm_head.
+    # A rank has 16 columns, but k is bounded by the full vocabulary of 32.
+    wide_cfg = _make_vllm_config(
+        AuxOutputConfig(return_topk_logprobs=20, object_key_prefix="topk-1")
+    )
+    wide = AuxFieldCapturer(model, wide_cfg)  # type: ignore[arg-type]
+    result, _ = wide.snapshot(9, FieldCaptureContext(hidden_states=hs))
+    values, ids = expected_logits.log_softmax(-1).topk(20)
+    torch.testing.assert_close(result[TOPK_TOKEN_IDS], ids.int())
+    torch.testing.assert_close(result[TOPK_LOGPROBS], values)
+
+    # The global vocabulary limit and model compatibility checks still apply.
     bad_vocab_cfg = _make_vllm_config(
         AuxOutputConfig(return_topk_logprobs=64, object_key_prefix="topk-1")
     )
     with pytest.raises(ValueError, match="exceeds vocab_size"):
         AuxFieldCapturer(model, bad_vocab_cfg)  # type: ignore[arg-type]
-
-    bad_shard_cfg = _make_vllm_config(
-        AuxOutputConfig(return_topk_logprobs=20, object_key_prefix="topk-1")
-    )
-    with pytest.raises(ValueError, match="per-TP-rank vocab shard size"):
-        AuxFieldCapturer(model, bad_shard_cfg)  # type: ignore[arg-type]
 
     lai_model, _, _ = _make_lm_model(8, 32, logits_as_input=True)
     with pytest.raises(ValueError, match="logits_as_input"):

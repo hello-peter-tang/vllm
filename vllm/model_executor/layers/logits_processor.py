@@ -312,7 +312,9 @@ class LogitsProcessor(PluggableLayer):
                     keepdim=True,
                 )
 
-        values, ids = _topk(logits, k)
+        # A global top-k can span more tokens than one rank has columns.
+        local_k = min(k, logits.shape[-1]) if lm_head.tp_size > 1 else k
+        values, ids = _topk(logits, local_k)
         # Convert shard-local indices to global vocab indices.
         ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
 

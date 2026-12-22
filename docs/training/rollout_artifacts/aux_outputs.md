@@ -130,6 +130,11 @@ On Mooncake: `"mode": "standalone-store"` and `"global_segment_size": 0` in the 
 
 ## Configuration
 
+`return_topk_logprobs` selects the top `k` token IDs and their log probabilities
+over the full vocabulary. For example, a 512-token vocabulary split across eight
+tensor-parallel ranks supports `k=80`, even though each rank holds only 64 tokens.
+The upper bound is the unpadded vocabulary size.
+
 | `AuxOutputConfig` field | Meaning |
 | --- | --- |
 | `enable_return_routed_experts` | Capture routed experts. Without it nothing is delivered. |

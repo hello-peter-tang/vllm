@@ -105,15 +105,11 @@ def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
         raise ValueError(
             "return_topk_logprobs does not support logits_as_input models."
         )
-    for limit, label in (
-        (getattr(logits_processor, "org_vocab_size", None), "vocab_size"),
-        (
-            getattr(lm_head, "num_embeddings_per_partition", None),
-            "per-TP-rank vocab shard size",
-        ),
-    ):
-        if isinstance(limit, int) and k > limit:
-            raise ValueError(f"return_topk_logprobs ({k}) exceeds {label} ({limit}).")
+    vocab_size = getattr(logits_processor, "org_vocab_size", None)
+    if isinstance(vocab_size, int) and k > vocab_size:
+        raise ValueError(
+            f"return_topk_logprobs ({k}) exceeds vocab_size ({vocab_size})."
+        )
     return logits_processor, lm_head
 
 
